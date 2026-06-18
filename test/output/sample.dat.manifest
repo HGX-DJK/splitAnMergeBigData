@@ -1,0 +1,12 @@
+# 文件拆分清单
+# 生成时间: Thu Jun 18 11:57:22 CST 2026
+
+original_name=sample.dat
+original_size=5242880
+original_md5=5f363e0e58a95f06cbe9bbc662c5dfb6
+part_count=3
+
+# 分块MD5列表
+part000_md5=b2d1236c286a3c0704224fe4105eca49
+part001_md5=b2d1236c286a3c0704224fe4105eca49
+part002_md5=b6d81b360a5672d80c27430f39153e2c
