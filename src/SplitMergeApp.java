@@ -10,6 +10,7 @@ public class SplitMergeApp {
     private static final int BUFFER_SIZE = 1024 * 1024;  // 1MB buffer
     private static final String PART_EXTENSION = ".part";
     private static final String MANIFEST_EXTENSION = ".manifest";
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
 
     public static void main(String[] args) throws Exception {
         if (args.length < 1) {
@@ -204,46 +205,51 @@ public class SplitMergeApp {
         System.out.println("分块数量: " + partCount);
         System.out.println("输出目录: " + outputDir);
 
-        // 预计算原始文件MD5
-        System.out.println("\n正在计算原始文件MD5...");
-        String originalMd5 = calculateMd5(filePath);
-
-        // 记录分块MD5
+        // 计算原始文件MD5和分块MD5（一次读取完成）
+        System.out.println("\n正在计算MD5并拆分...");
+        MessageDigest originalMd = MessageDigest.getInstance("MD5");
         List<String> partMd5List = new ArrayList<>();
 
         try (FileInputStream fis = new FileInputStream(inputFile);
+             BufferedInputStream bis = new BufferedInputStream(fis, BUFFER_SIZE);
              FileChannel inChannel = fis.getChannel()) {
+
+            ByteBuffer buffer = ByteBuffer.allocate(BUFFER_SIZE);
 
             for (int i = 0; i < partCount; i++) {
                 String partPath = new File(outDir, baseName + PART_EXTENSION + String.format("%03d", i)).getAbsolutePath();
 
                 System.out.printf("\n正在创建分块 %d/%d: %s%n", i + 1, partCount, new File(partPath).getName());
 
-                MessageDigest md = MessageDigest.getInstance("MD5");
+                MessageDigest partMd = MessageDigest.getInstance("MD5");
                 long remaining = chunkSize;
 
-                try (FileOutputStream fos = new FileOutputStream(partPath)) {
+                try (FileOutputStream fos = new FileOutputStream(partPath);
+                     BufferedOutputStream bos = new BufferedOutputStream(fos, BUFFER_SIZE)) {
                     while (remaining > 0) {
                         int bytesToRead = (int) Math.min(remaining, BUFFER_SIZE);
-                        ByteBuffer buffer = ByteBuffer.allocate(bytesToRead);
+                        buffer.clear();
                         int read = inChannel.read(buffer);
                         if (read == -1) break;
 
                         buffer.flip();
                         byte[] bytes = new byte[read];
                         buffer.get(bytes);
-                        md.update(bytes);
-                        fos.write(bytes);
+                        originalMd.update(bytes);
+                        partMd.update(bytes);
+                        bos.write(bytes);
 
                         remaining -= read;
                     }
                 }
 
-                String partMd5 = bytesToHex(md.digest());
+                String partMd5 = bytesToHex(partMd.digest());
                 partMd5List.add(partMd5);
                 System.out.println("  分块MD5: " + partMd5);
             }
         }
+
+        String originalMd5 = bytesToHex(originalMd.digest());
 
         // 生成清单文件
         String manifestPath = new File(outDir, baseName + MANIFEST_EXTENSION).getAbsolutePath();
@@ -256,19 +262,17 @@ public class SplitMergeApp {
 
     private static void writeManifest(String path, String originalName, long originalSize,
                                       String originalMd5, List<String> partMd5List) throws IOException {
-        try (PrintWriter writer = new PrintWriter(new FileWriter(path))) {
-            writer.println("# 文件拆分清单");
-            writer.println("# 生成时间: " + new Date());
-            writer.println();
-            writer.println("original_name=" + originalName);
-            writer.println("original_size=" + originalSize);
-            writer.println("original_md5=" + originalMd5);
-            writer.println("part_count=" + partMd5List.size());
-            writer.println();
-            writer.println("# 分块MD5列表");
-            for (int i = 0; i < partMd5List.size(); i++) {
-                writer.println("part" + String.format("%03d", i) + "_md5=" + partMd5List.get(i));
-            }
+        Properties props = new Properties();
+        props.setProperty("original_name", originalName);
+        props.setProperty("original_size", String.valueOf(originalSize));
+        props.setProperty("original_md5", originalMd5);
+        props.setProperty("part_count", String.valueOf(partMd5List.size()));
+        for (int i = 0; i < partMd5List.size(); i++) {
+            props.setProperty("part" + String.format("%03d", i) + "_md5", partMd5List.get(i));
+        }
+
+        try (FileOutputStream fos = new FileOutputStream(path)) {
+            props.store(fos, "文件拆分清单 - 生成时间: " + new Date());
         }
     }
 
@@ -318,7 +322,8 @@ public class SplitMergeApp {
 
         MessageDigest md = MessageDigest.getInstance("MD5");
 
-        try (FileOutputStream fos = new FileOutputStream(outputFile)) {
+        try (FileOutputStream fos = new FileOutputStream(outputFile);
+             BufferedOutputStream bos = new BufferedOutputStream(fos, BUFFER_SIZE)) {
             byte[] buffer = new byte[BUFFER_SIZE];
 
             for (int i = 0; i < partFiles.size(); i++) {
@@ -326,19 +331,18 @@ public class SplitMergeApp {
                 System.out.printf("正在合并分块 %d/%d: %s%n", i + 1, partFiles.size(),
                     new File(partPath).getName());
 
-                try (FileInputStream fis = new FileInputStream(partPath)) {
+                try (FileInputStream fis = new FileInputStream(partPath);
+                     BufferedInputStream bis = new BufferedInputStream(fis, BUFFER_SIZE)) {
                     int bytesRead;
-                    while ((bytesRead = fis.read(buffer)) != -1) {
-                        fos.write(buffer, 0, bytesRead);
+                    while ((bytesRead = bis.read(buffer)) != -1) {
+                        bos.write(buffer, 0, bytesRead);
                         md.update(buffer, 0, bytesRead);
                     }
                 }
             }
         }
 
-        // 直接使用写入的字节计算MD5
-        System.out.println("\n正在计算合并后文件的MD5...");
-        String mergedMd5 = calculateMd5(outputFile);
+        String mergedMd5 = bytesToHex(md.digest());
         System.out.println("合并完成!");
         System.out.println("输出文件: " + outputFile);
         System.out.println("MD5: " + mergedMd5);
@@ -422,12 +426,13 @@ public class SplitMergeApp {
             long totalRead = 0;
             int lastProgress = 0;
 
-            while (channel.read(buffer) != -1) {
+            int bytesRead;
+            while ((bytesRead = channel.read(buffer)) != -1) {
                 buffer.flip();
                 md.update(buffer);
                 buffer.clear();
 
-                totalRead += BUFFER_SIZE;
+                totalRead += bytesRead;
                 if (fileSize > 0) {
                     int progress = (int) Math.min(100, totalRead * 100 / fileSize);
                     if (progress >= lastProgress + 10) {
@@ -487,11 +492,13 @@ public class SplitMergeApp {
     }
 
     private static String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
+        char[] hexChars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            hexChars[i * 2] = HEX_CHARS[v >>> 4];
+            hexChars[i * 2 + 1] = HEX_CHARS[v & 0x0F];
         }
-        return sb.toString();
+        return new String(hexChars);
     }
 
     private static String formatSize(long size) {
